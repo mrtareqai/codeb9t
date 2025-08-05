@@ -11,24 +11,18 @@ from selenium.webdriver.support import expected_conditions as EC
 from driver import companies, get_driver
 
 # Configuration constants
-LENGTH_STACK_MIN = 460
 LENGTH_STACK_MAX = 1000  # max history length
 PERIOD = 0  # will be set when history is taken
 STACK = {}  # {timestamp: value}
 ACTIONS = {}  # {datetime: value} when an action was made
-MAX_ACTIONS = 1
 ACTIONS_SECONDS = 10  # how long an action stays valid
-OHLC = {}  # لتخزين بيانات الشموع
-OHLC_PERIOD = 1  # ثانية واحدة لكل شمعة
+OHLC_M1 = {}  # To store 1-minute OHLC candle data
+OHLC_M5 = {}  # To store 5-minute OHLC candle data
 LAST_REFRESH = datetime.now()
 CURRENCY = None
 CURRENCY_CHANGE = False
 CURRENCY_CHANGE_DATE = datetime.now()
 HISTORY_TAKEN = False
-CLOSED_TRADES_LENGTH = 3
-MODEL = None
-SCALER = None
-PREVIOUS = 1200
 MAX_DEPOSIT = 0
 MIN_DEPOSIT = 0
 INIT_DEPOSIT = None
@@ -68,7 +62,7 @@ def handle_daily_contest():
             ))
         )
         contest_url = contest_link.get_attribute('href')
-        print(f"تم العثور على رابط المسابقة: {contest_url}")
+        print(f"Contest link found: {contest_url}")
         driver.get(contest_url)
         try:
             continue_button = WebDriverWait(driver, 10).until(
@@ -78,11 +72,11 @@ def handle_daily_contest():
                 ))
             )
             continue_button.click()
-            print("تم النقر على زر الاستمرار")
+            print("Clicked the continue button.")
         except Exception:
-            print("لم يظهر زر الاستمرار")
+            print("Continue button did not appear.")
     except Exception as e:
-        print(f"فشل في الدخول إلى المسابقة: {e}")
+        print(f"Failed to enter contest: {e}")
 
 
 def change_currency():
@@ -141,7 +135,120 @@ def do_action(signal):
     except Exception as e:
         print(f"Error in do_action: {e}")
 
-        
+
+def calculate_sma(ohlc_data, period=20):
+    """
+    Calculates the Simple Moving Average for a given period.
+    """
+    sorted_candles = sorted(ohlc_data.items())
+    if len(sorted_candles) < period:
+        return None
+
+    closes = [candle['close'] for _, candle in sorted_candles[-period:]]
+    return sum(closes) / period
+
+
+def get_m5_trend(ohlc_m5, period=20):
+    """
+    Determines the overall trend based on the 5-minute (M5) timeframe.
+    """
+    if len(ohlc_m5) < period + 1:
+        return "Ranging"  # Not enough data
+
+    sorted_candles = sorted(ohlc_m5.items())
+
+    # Calculate SMA for the most recent `period` candles
+    closes_current = [c['close'] for _, c in sorted_candles[-period:]]
+    sma_current = sum(closes_current) / period
+
+    # Calculate SMA for the previous `period` candles (shifted by 1)
+    closes_previous = [c['close'] for _, c in sorted_candles[-(period + 1):-1]]
+    sma_previous = sum(closes_previous) / period
+
+    last_close = sorted_candles[-1][1]['close']
+
+    if last_close > sma_current and sma_current > sma_previous:
+        return "Uptrend"
+    elif last_close < sma_current and sma_current < sma_previous:
+        return "Downtrend"
+    else:
+        return "Ranging"
+
+
+def calculate_bollinger_bands(ohlc_data, period=20, std_dev_multiplier=2):
+    """
+    Calculates Bollinger Bands.
+    """
+    sorted_candles = sorted(ohlc_data.items())
+    if len(sorted_candles) < period:
+        return None, None, None  # Not enough data
+
+    closes = [candle['close'] for _, candle in sorted_candles[-period:]]
+    sma = sum(closes) / period
+    std_dev = np.std(closes)
+
+    upper_band = sma + (std_dev * std_dev_multiplier)
+    lower_band = sma - (std_dev * std_dev_multiplier)
+
+    return sma, upper_band, lower_band
+
+
+def get_m1_bollinger_bands(ohlc_m1, period=20):
+    """
+    Calculates and returns the Bollinger Bands for the M1 timeframe.
+    """
+    sma, upper_band, lower_band = calculate_bollinger_bands(ohlc_m1, period)
+    return sma, upper_band, lower_band
+
+
+def strategy_ranging(lower_band, upper_band):
+    """
+    Executes a trading strategy for a ranging market.
+    Buys at support (lower Bollinger Band) and sells at resistance (upper Bollinger Band).
+    """
+    try:
+        last_price = list(STACK.values())[-1]
+    except (IndexError, KeyError):
+        return
+
+    if last_price < lower_band:
+        print("Ranging strategy: Price below lower band. Placing CALL.")
+        do_action('call')
+    elif last_price > upper_band:
+        print("Ranging strategy: Price above upper band. Placing PUT.")
+        do_action('put')
+
+
+def strategy_uptrend(middle_band):
+    """
+    Executes a trading strategy for an uptrending market.
+    Buys on pullbacks to the middle Bollinger Band (SMA).
+    """
+    try:
+        last_price = list(STACK.values())[-1]
+    except (IndexError, KeyError):
+        return
+
+    # Condition: Price pulls back to the middle band
+    if last_price <= middle_band:
+        print("Uptrend strategy: Price pulled back to middle band. Placing CALL.")
+        do_action('call')
+
+
+def strategy_downtrend(middle_band):
+    """
+    Executes a trading strategy for a downtrending market.
+    Sells on rallies to the middle Bollinger Band (SMA).
+    """
+    try:
+        last_price = list(STACK.values())[-1]
+    except (IndexError, KeyError):
+        return
+
+    # Condition: Price rallies to the middle band
+    if last_price >= middle_band:
+        print("Downtrend strategy: Price rallied to middle band. Placing PUT.")
+        do_action('put')
 
 
 def hand_delay():
@@ -152,18 +259,18 @@ def get_amounts(amount):
     amounts = []
     try:
         if not isinstance(amount, (int, float)) or amount <= 0:
-            print(f"قيمة الإيداع غير صالحة: {amount}. يتم استخدام القيمة الافتراضية 1.")
+            print(f"Invalid deposit value: {amount}. Using default value of 1.")
             return [1]
         while amount > 1:
             amount = int(amount / MARTINGALE_COEFFICIENT)
             amounts.insert(0, amount)
         if not amounts:
             amounts = [1]
-        amounts = [max(a, 1) for a in amounts]  # تجنب الأرقام ≤ 0
+        amounts = [max(a, 1) for a in amounts]  # Avoid numbers <= 0
         print(f'Martingale stack: {amounts}, init deposit: {INIT_DEPOSIT}')
         return amounts
     except Exception as e:
-        print(f"خطأ في حساب المبالغ: {e}")
+        print(f"Error calculating amounts: {e}")
         return [1]
 
 
@@ -186,13 +293,13 @@ def manage_closed_trades(deposit):
     val_str = field.get_attribute('value').replace(',', '').strip()
     # handle empty or invalid
     if not val_str:
-        print("تحذير: قيمة المبلغ فارغة.")
+        print("Warning: Amount value is empty.")
         amount_value = 1
     else:
         try:
             amount_value = int(val_str)
         except ValueError as ve:
-            print(f"خطأ في تحويل المبلغ إلى رقم: {ve}. يتم تعيين القيمة إلى 1.")
+            print(f"Error converting amount to number: {ve}. Setting value to 1.")
             amount_value = 1
     base = '#modal-root div.virtual-keyboard div:nth-child({}) div'
     # win condition (index 4)
@@ -211,33 +318,46 @@ def manage_closed_trades(deposit):
             driver.find_element(By.CSS_SELECTOR, base.format(NUMBERS['1'])).click(); hand_delay()
     closed_tab.find_element(By.XPATH, '..').click()
 
-def update_ohlc(timestamp, value):
+def update_candles(timestamp, value):
     """
-    يجمع القيم في هيكل OHLC لكل ثانية.
+    Aggregates tick data into M1 and M5 OHLC candles.
     """
-    period_start = timestamp - (timestamp % OHLC_PERIOD)
-    candle = OHLC.get(period_start)
-    if candle:
-        candle['high'] = max(candle['high'], value)
-        candle['low'] = min(candle['low'], value)
-        candle['close'] = value
+    # Update M1 candles
+    m1_period_start = timestamp - (timestamp % 60)
+    candle_m1 = OHLC_M1.get(m1_period_start)
+    if candle_m1:
+        candle_m1['high'] = max(candle_m1['high'], value)
+        candle_m1['low'] = min(candle_m1['low'], value)
+        candle_m1['close'] = value
     else:
-        OHLC[period_start] = {
-            'open': value,
-            'high': value,
-            'low': value,
-            'close': value
-        }
+        OHLC_M1[m1_period_start] = {'open': value, 'high': value, 'low': value, 'close': value}
 
-    if len(OHLC) > 1000:
-        oldest = min(OHLC)
-        del OHLC[oldest]
+    # Update M5 candles
+    m5_period_start = timestamp - (timestamp % 300)
+    candle_m5 = OHLC_M5.get(m5_period_start)
+    if candle_m5:
+        candle_m5['high'] = max(candle_m5['high'], value)
+        candle_m5['low'] = min(candle_m5['low'], value)
+        candle_m5['close'] = value
+    else:
+        OHLC_M5[m5_period_start] = {'open': value, 'high': value, 'low': value, 'close': value}
+
+    # Prune old candles to manage memory
+    if len(OHLC_M1) > 200:  # Keep last 200 M1 candles
+        oldest_m1 = min(OHLC_M1)
+        del OHLC_M1[oldest_m1]
+    if len(OHLC_M5) > 200:  # Keep last 200 M5 candles
+        oldest_m5 = min(OHLC_M5)
+        del OHLC_M5[oldest_m5]
 
 def check_values():
     """
-    استراتيجية بسيطة: إذا الشمعة الأخيرة كانت صاعدة وقبلها أيضًا صاعدة → Call
-                       إذا الشمعة الأخيرة كانت هابطة وقبلها أيضًا هابطة → Put
+    Main trading logic function. It analyzes the market and executes trades.
     """
+    # Only trade at the start of a new minute (e.g., first 5 seconds)
+    if datetime.now().second > 5:
+        return
+
     try:
         deposit = driver.find_element(By.CSS_SELECTOR,
             'body > div.wrapper > div.wrapper__top > header .balance-info-block__balance > span'
@@ -246,7 +366,6 @@ def check_values():
         return
 
     global IS_AMOUNT_SET, AMOUNTS, INIT_DEPOSIT
-
     if not INIT_DEPOSIT:
         INIT_DEPOSIT = get_deposit_value(deposit)
     if not AMOUNTS:
@@ -255,43 +374,45 @@ def check_values():
         manage_closed_trades(deposit)
         IS_AMOUNT_SET = True
 
-    # لا تنفذ كل مرة، انتظر توقيت مناسب (كل 5 ثوانٍ مثلًا)
-    if datetime.now().second % 5 != 0:
+    # 1. Get M5 Trend
+    m5_trend = get_m5_trend(OHLC_M5)
+
+    # 2. Get M1 Bollinger Bands
+    m1_sma, m1_upper_band, m1_lower_band = get_m1_bollinger_bands(OHLC_M1)
+
+    if m1_sma is None:
+        print("Not enough M1 data to calculate Bollinger Bands. Waiting...")
         return
 
-    sorted_ohlc = sorted(OHLC.items())[-3:]  # آخر 3 شموع
+    print(f"M5 Trend: {m5_trend}")
 
-    if len(sorted_ohlc) < 3:
-        return
-
-    # شموع على التوالي
-    _, candle1 = sorted_ohlc[-3]
-    _, candle2 = sorted_ohlc[-2]
-    _, candle3 = sorted_ohlc[-1]
-
-    def is_bullish(c): return c['close'] > c['open']
-    def is_bearish(c): return c['close'] < c['open']
-
-    if is_bullish(candle2) and is_bullish(candle3):
-        do_action('call')
-    elif is_bearish(candle2) and is_bearish(candle3):
-        do_action('put')
+    # 3. Execute strategy based on M5 trend
+    if m5_trend == "Uptrend":
+        # In an uptrend, we only look for buying opportunities.
+        # The trend-following strategy is to buy on dips.
+        strategy_uptrend(m1_sma)
+    elif m5_trend == "Downtrend":
+        # In a downtrend, we only look for selling opportunities.
+        # The trend-following strategy is to sell on rallies.
+        strategy_downtrend(m1_sma)
+    elif m5_trend == "Ranging":
+        # In a ranging market, we use the Bollinger Bands to find reversal points.
+        strategy_ranging(m1_lower_band, m1_upper_band)
 
 
 
 def websocket_log(stack):
     """
-    يتعامل مع WebSocket:
-    - يتابع تغيّر العملة
-    - يحلل البيانات القادمة
-    - يحدث STACK
-    - يحدث OHLC
-    - يشغّل الاستراتيجية بناءً على الشمعة
+    Handles WebSocket communication:
+    - Monitors currency changes.
+    - Analyzes incoming data.
+    - Updates the STACK and OHLC data.
+    - Triggers the trading strategy based on the candles.
     """
     global CURRENCY, CURRENCY_CHANGE, CURRENCY_CHANGE_DATE, HISTORY_TAKEN
     global PERIOD, ACTIONS_SECONDS, INIT_DEPOSIT, MODEL
 
-    # احصل على الرمز الحالي للعملة من واجهة الموقع
+    # Get the current currency symbol from the page
     current_symbol = CURRENCY
     try:
         elem = WebDriverWait(driver, 10).until(
@@ -301,7 +422,7 @@ def websocket_log(stack):
     except:
         current_symbol = "Unknown"
 
-    # إذا تغيّرت العملة قم بإعادة التهيئة
+    # If the currency has changed, reset everything
     if current_symbol != CURRENCY:
         CURRENCY = current_symbol
         CURRENCY_CHANGE = True
@@ -315,16 +436,16 @@ def websocket_log(stack):
         MODEL = None
         INIT_DEPOSIT = None
 
-    # حلل كل رسالة WebSocket
+    # Analyze every WebSocket message
     for ws in driver.get_log('performance'):
         msg = json.loads(ws['message'])['message']
         resp = msg.get('params', {}).get('response', {})
 
         if resp.get('opcode') == 2 and not CURRENCY_CHANGE:
-            # فك تشفير البيانات القادمة
+            # Decode the incoming data
             data = json.loads(base64.b64decode(resp['payloadData']).decode())
 
-            # إذا أول مرة نستقبل التاريخ — خزّنه كله
+            # If it's the first time we receive history, store it all
             if not HISTORY_TAKEN and 'history' in data:
                 PERIOD = data['period']
                 ACTIONS_SECONDS = PERIOD - 1
@@ -332,29 +453,29 @@ def websocket_log(stack):
                 HISTORY_TAKEN = True
                 print(f"History taken: asset={data['asset']}, period={PERIOD}, len={len(stack)})")
 
-            # احصل على بيانات السعر اللحظي
+            # Get the real-time price data
             try:
                 symbol, timestamp, value = data[0]
             except:
                 continue
 
-            # تأكد من تطابق الرمز
+            # Ensure the symbol matches
             clean = current_symbol.replace('/', '').replace(' ', '')
             if clean.lower() != symbol.replace('_', '').lower() and companies.get(current_symbol) != symbol:
                 continue
 
-            # إذا STACK ممتلئ — احذف الأقدم
+            # If STACK is full, remove the oldest entry
             if len(stack) >= LENGTH_STACK_MAX:
                 stack.pop(next(iter(stack)))
 
-            # أضف السعر الجديد إلى STACK
+            # Add the new price to the STACK
             if int(timestamp) not in stack:
                 stack[int(timestamp)] = value
 
-            # 🔥 تحديث OHLC في كل tick
-            update_ohlc(int(timestamp), value)
+            # Update OHLC data with every new tick
+            update_candles(int(timestamp), value)
 
-            # 🔥 نفّذ الاستراتيجية فورًا بناءً على الشمعة
+            # Execute the trading strategy
             check_values()
 
     return stack
@@ -366,6 +487,6 @@ if __name__ == '__main__':
         try:
             STACK = websocket_log(STACK)
         except Exception as e:
-            print(f"خطأ غير متوقع: {e}")
+            print(f"An unexpected error occurred: {e}")
             driver.refresh()
             time.sleep(10)
