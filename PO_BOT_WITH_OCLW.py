@@ -201,53 +201,68 @@ def get_m1_bollinger_bands(ohlc_m1, period=20):
     return sma, upper_band, lower_band
 
 
-def strategy_ranging(lower_band, upper_band):
+def strategy_ranging(ohlc_m1, lower_band, upper_band):
     """
     Executes a trading strategy for a ranging market.
-    Buys at support (lower Bollinger Band) and sells at resistance (upper Bollinger Band).
+    Waits for a touch of a band, then a confirmation candle reversing from the band.
     """
-    try:
-        last_price = list(STACK.values())[-1]
-    except (IndexError, KeyError):
+    sorted_candles = sorted(ohlc_m1.items())
+    if len(sorted_candles) < 2:
         return
 
-    if last_price < lower_band:
-        print("Ranging strategy: Price below lower band. Placing CALL.")
+    _, prev_candle = sorted_candles[-2]
+    _, last_candle = sorted_candles[-1]
+
+    # Look for a call signal (rejection from lower band)
+    is_bullish_rejection = prev_candle['low'] <= lower_band and last_candle['close'] > last_candle['open']
+    if is_bullish_rejection:
+        print("Ranging strategy: Rejection from lower band. Placing CALL.")
         do_action('call')
-    elif last_price > upper_band:
-        print("Ranging strategy: Price above upper band. Placing PUT.")
+
+    # Look for a put signal (rejection from upper band)
+    is_bearish_rejection = prev_candle['high'] >= upper_band and last_candle['close'] < last_candle['open']
+    if is_bearish_rejection:
+        print("Ranging strategy: Rejection from upper band. Placing PUT.")
         do_action('put')
 
 
-def strategy_uptrend(middle_band):
+def strategy_uptrend(ohlc_m1, middle_band):
     """
     Executes a trading strategy for an uptrending market.
-    Buys on pullbacks to the middle Bollinger Band (SMA).
+    Waits for a pullback to the middle band, then a bullish confirmation candle.
     """
-    try:
-        last_price = list(STACK.values())[-1]
-    except (IndexError, KeyError):
+    sorted_candles = sorted(ohlc_m1.items())
+    if len(sorted_candles) < 2:
         return
 
-    # Condition: Price pulls back to the middle band
-    if last_price <= middle_band:
-        print("Uptrend strategy: Price pulled back to middle band. Placing CALL.")
+    _, prev_candle = sorted_candles[-2]
+    _, last_candle = sorted_candles[-1]
+
+    is_bullish = last_candle['close'] > last_candle['open']
+    pulled_back = prev_candle['low'] <= middle_band
+
+    if pulled_back and is_bullish:
+        print("Uptrend strategy: Pullback and bullish confirmation. Placing CALL.")
         do_action('call')
 
 
-def strategy_downtrend(middle_band):
+def strategy_downtrend(ohlc_m1, middle_band):
     """
     Executes a trading strategy for a downtrending market.
-    Sells on rallies to the middle Bollinger Band (SMA).
+    Waits for a rally to the middle band, then a bearish confirmation candle.
     """
-    try:
-        last_price = list(STACK.values())[-1]
-    except (IndexError, KeyError):
+    sorted_candles = sorted(ohlc_m1.items())
+    if len(sorted_candles) < 2:
         return
 
-    # Condition: Price rallies to the middle band
-    if last_price >= middle_band:
-        print("Downtrend strategy: Price rallied to middle band. Placing PUT.")
+    _, prev_candle = sorted_candles[-2]
+    _, last_candle = sorted_candles[-1]
+
+    is_bearish = last_candle['close'] < last_candle['open']
+    rallied = prev_candle['high'] >= middle_band
+
+    if rallied and is_bearish:
+        print("Downtrend strategy: Rally and bearish confirmation. Placing PUT.")
         do_action('put')
 
 
@@ -389,15 +404,15 @@ def check_values():
     # 3. Execute strategy based on M5 trend
     if m5_trend == "Uptrend":
         # In an uptrend, we only look for buying opportunities.
-        # The trend-following strategy is to buy on dips.
-        strategy_uptrend(m1_sma)
+        # The trend-following strategy is to buy on dips with confirmation.
+        strategy_uptrend(OHLC_M1, m1_sma)
     elif m5_trend == "Downtrend":
         # In a downtrend, we only look for selling opportunities.
-        # The trend-following strategy is to sell on rallies.
-        strategy_downtrend(m1_sma)
+        # The trend-following strategy is to sell on rallies with confirmation.
+        strategy_downtrend(OHLC_M1, m1_sma)
     elif m5_trend == "Ranging":
         # In a ranging market, we use the Bollinger Bands to find reversal points.
-        strategy_ranging(m1_lower_band, m1_upper_band)
+        strategy_ranging(OHLC_M1, m1_lower_band, m1_upper_band)
 
 
 
@@ -450,6 +465,13 @@ def websocket_log(stack):
                 PERIOD = data['period']
                 ACTIONS_SECONDS = PERIOD - 1
                 stack = {int(d[0]): d[1] for d in data['history']}
+
+                # Pre-fill OHLC data from history
+                print("Pre-filling OHLC data from history...")
+                for d in data['history']:
+                    update_candles(int(d[0]), d[1])
+                print("OHLC data pre-filled.")
+
                 HISTORY_TAKEN = True
                 print(f"History taken: asset={data['asset']}, period={PERIOD}, len={len(stack)})")
 
